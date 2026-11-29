@@ -76,6 +76,19 @@ public final class PowerMonitor: ObservableObject {
     @Published public var monthActiveSeconds: Int = 0
     @Published public var isLaunchAtLogin: Bool = false
 
+    // MARK: - Battery Charge State
+    /// Battery charge level 0–100, or nil until the first ioreg sample arrives.
+    @Published public var batteryPercent: Int? = nil
+    @Published public var isCharging: Bool = false
+    @Published public var isFullyCharged: Bool = false
+    /// Minutes until empty (on battery) or until full (charging); nil while macOS is still estimating.
+    @Published public var batteryMinutesRemaining: Int? = nil
+    @Published public var showBatteryPercentInMenuBar: Bool {
+        didSet {
+            UserDefaults.standard.set(showBatteryPercentInMenuBar, forKey: "showBatteryPercentInMenuBar")
+        }
+    }
+
     // MARK: - Location & Profile Tracking
     @Published public var currentSSID: String? = nil
     @Published public var currentLocation: LocationType = .home
@@ -142,6 +155,8 @@ public final class PowerMonitor: ObservableObject {
         } else {
             self.tariffPerKWh = savedTariff
         }
+
+        self.showBatteryPercentInMenuBar = UserDefaults.standard.object(forKey: "showBatteryPercentInMenuBar") as? Bool ?? true
 
         // Load Location Preferences
         self.homeWifiNetworks = UserDefaults.standard.stringArray(forKey: "homeWifiNetworks") ?? []
@@ -278,9 +293,15 @@ public final class PowerMonitor: ObservableObject {
 
         // 2. Parse SystemPowerIn, SystemLoad, dan Adapter Info
         let (pIn_mW, pLoad_mW, parsedWatts, parsedName) = parseBatteryTelemetry(from: output)
+        let charge = parseChargeState(from: output)
 
         DispatchQueue.main.async { [weak self] in
             guard let self = self else { return }
+
+            self.batteryPercent = charge.percent
+            self.isCharging = charge.isCharging
+            self.isFullyCharged = charge.isFullyCharged
+            self.batteryMinutesRemaining = charge.minutesRemaining
 
             self.currentSSID = detectedSSID
             self.updateCurrentLocation()
@@ -386,6 +407,37 @@ public final class PowerMonitor: ObservableObject {
         let name = extractString(pattern: "\"Name\"\\s*=\\s*\"([^\"]+)\"") ?? ""
 
         return (pIn, pLoad, watts, name)
+    }
+
+    /// Reads charge level and time estimates from the top-level AppleSmartBattery keys.
+    /// On Apple Silicon `MaxCapacity` is 100 and `CurrentCapacity` is already a percentage,
+    /// but the ratio is used so older/Intel-style mAh values also work.
+    private func parseChargeState(from output: String) -> (percent: Int?, isCharging: Bool, isFullyCharged: Bool, minutesRemaining: Int?) {
+        let nsString = output as NSString
+        func firstMatch(_ pattern: String) -> String? {
+            guard let regex = try? NSRegularExpression(pattern: pattern),
+                  let match = regex.firstMatch(in: output, range: NSRange(location: 0, length: nsString.length)),
+                  match.numberOfRanges > 1 else { return nil }
+            return nsString.substring(with: match.range(at: 1))
+        }
+
+        var percent: Int? = nil
+        if let cur = firstMatch("\"CurrentCapacity\"\\s*=\\s*(\\d+)").flatMap(Int.init),
+           let max = firstMatch("\"MaxCapacity\"\\s*=\\s*(\\d+)").flatMap(Int.init), max > 0 {
+            percent = min(100, Int((Double(cur) / Double(max) * 100).rounded()))
+        }
+
+        let charging = firstMatch("\"IsCharging\"\\s*=\\s*(Yes|No)") == "Yes"
+        let full = firstMatch("\"FullyCharged\"\\s*=\\s*(Yes|No)") == "Yes"
+
+        // 65535 means macOS is still calculating the estimate.
+        let key = charging ? "AvgTimeToFull" : "AvgTimeToEmpty"
+        var minutes: Int? = nil
+        if let m = firstMatch("\"\(key)\"\\s*=\\s*(\\d+)").flatMap(Int.init), m > 0, m < 65535 {
+            minutes = m
+        }
+
+        return (percent, charging, full, minutes)
     }
 
     // MARK: - Location & GPS Management
