@@ -108,7 +108,7 @@ public struct MenuBarPopoverView: View {
                         Circle()
                             .fill(Color.secondary)
                             .frame(width: 7, height: 7)
-                        Image(systemName: "battery.100")
+                        Image(systemName: BatterySymbol.name(for: powerMonitor.batteryPercent))
                             .font(.system(size: 10, weight: .semibold))
                             .foregroundColor(.secondary)
                         Text("Battery Mode (Tracking Paused)")
@@ -164,6 +164,8 @@ public struct MenuBarPopoverView: View {
                 }
             }
 
+            batteryStatusRow
+
             // Sub-info Daya Murni Sistem
             if powerMonitor.isExternalConnected {
                 HStack(spacing: 8) {
@@ -175,6 +177,40 @@ public struct MenuBarPopoverView: View {
                 .font(.system(size: 11))
                 .foregroundColor(.secondary)
             }
+        }
+    }
+
+    // MARK: - Battery Status Row
+    @ViewBuilder
+    private var batteryStatusRow: some View {
+        if let percent = powerMonitor.batteryPercent {
+            HStack(spacing: 6) {
+                Image(systemName: BatterySymbol.name(for: percent, charging: powerMonitor.isCharging))
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundColor(percent <= 20 && !powerMonitor.isExternalConnected ? .red : .secondary)
+                Text("\(percent)%")
+                    .font(.system(size: 13, weight: .semibold))
+                    .monospacedDigit()
+                Text(batteryDetailText)
+                    .font(.system(size: 11))
+                    .foregroundColor(.secondary)
+            }
+        }
+    }
+
+    private var batteryDetailText: String {
+        let time = powerMonitor.batteryMinutesRemaining.map { m in
+            m >= 60 ? "\(m / 60)h \(m % 60)m" : "\(m)m"
+        }
+        if powerMonitor.isFullyCharged {
+            return "Fully charged"
+        } else if powerMonitor.isCharging {
+            return time.map { "Charging, \($0) to full" } ?? "Charging"
+        } else if powerMonitor.isExternalConnected {
+            // On AC but not charging: usually held by the macOS charge limit.
+            return "On power, not charging"
+        } else {
+            return time.map { "\($0) remaining" } ?? "On battery"
         }
     }
 
@@ -531,6 +567,13 @@ public struct MenuBarPopoverView: View {
                     .font(.system(size: 11, weight: .semibold))
                     .toggleStyle(.switch)
                     .padding(10)
+
+                    Divider().padding(.leading, 10)
+
+                    Toggle("Show battery % in menu bar", isOn: $powerMonitor.showBatteryPercentInMenuBar)
+                        .font(.system(size: 11, weight: .semibold))
+                        .toggleStyle(.switch)
+                        .padding(10)
                 }
                 .background(Color(NSColor.controlBackgroundColor).opacity(0.6))
                 .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
