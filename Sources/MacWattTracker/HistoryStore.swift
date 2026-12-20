@@ -130,12 +130,27 @@ public final class HistoryStore {
         }
     }
 
-    /// Mengakumulasi total Wh pemakaian Rumah untuk bulan tertentu ("yyyy-MM")
-    public func monthlyHomeWh(for yearMonth: String) -> Double {
+    /// Mengakumulasi total Wh pemakaian Rumah untuk bulan tertentu ("yyyy-MM"), opsional untuk HomePlace tertentu
+    public func monthlyHomeWh(for yearMonth: String, placeId: UUID? = nil) -> Double {
         return queue.sync {
             inMemoryRecords.values
                 .filter { $0.date.hasPrefix(yearMonth) }
-                .reduce(0.0) { $0 + $1.homeWh }
+                .reduce(0.0) { sum, record in
+                    if let pid = placeId {
+                        return sum + (record.homeWhByPlace[pid.uuidString] ?? 0.0)
+                    } else {
+                        return sum + record.homeWh
+                    }
+                }
+        }
+    }
+
+    /// Mengakumulasi total biaya pemakaian Rumah untuk bulan tertentu ("yyyy-MM") berdasarkan tarif tiap rumah
+    public func monthlyHomeCost(for yearMonth: String, homes: [HomePlace]) -> Double {
+        return queue.sync {
+            inMemoryRecords.values
+                .filter { $0.date.hasPrefix(yearMonth) }
+                .reduce(0.0) { $0 + $1.calculateTotalCost(homes: homes) }
         }
     }
 
@@ -158,13 +173,13 @@ public final class HistoryStore {
     }
 
     /// Export history records to CSV formatted string
-    public func exportCSV(tariffPerKWh: Double) -> String {
+    public func exportCSV(tariffPerKWh: Double, homes: [HomePlace] = []) -> String {
         return queue.sync {
             var csv = "Date,Label,Active Duration,Active Seconds,Peak Watt (W),Total Energy (Wh),Home Energy (Wh),Outside Energy (Wh),Total kWh,Home kWh,Outside kWh,Tariff (IDR/kWh),Home Cost (IDR),Outside Value (IDR)\n"
             let sorted = Array(inMemoryRecords.values).sorted(by: { $0.date > $1.date })
 
             for r in sorted {
-                let homeCost = r.calculateHomeCost(tariffPerKWh: tariffPerKWh)
+                let homeCost = homes.isEmpty ? r.calculateHomeCost(tariffPerKWh: tariffPerKWh) : r.calculateTotalCost(homes: homes)
                 let outsideVal = r.calculateOutsideValue(tariffPerKWh: tariffPerKWh)
                 let row = "\"\(r.date)\",\"\(r.friendlyDateLabel)\",\"\(r.formattedDuration)\",\(r.activeSeconds),\(String(format: "%.1f", r.peakWatt)),\(String(format: "%.2f", r.totalWh)),\(String(format: "%.2f", r.homeWh)),\(String(format: "%.2f", r.outsideWh)),\(String(format: "%.4f", r.totalKWh)),\(String(format: "%.4f", r.homeKWh)),\(String(format: "%.4f", r.outsideKWh)),\(String(format: "%.2f", tariffPerKWh)),\(Int(round(homeCost))),\(Int(round(outsideVal)))\n"
                 csv.append(row)
@@ -174,8 +189,8 @@ public final class HistoryStore {
     }
 
     /// Menyimpan teks CSV ke file yang dipilih pengguna
-    public func saveCSV(to url: URL, tariffPerKWh: Double) throws {
-        let csvContent = exportCSV(tariffPerKWh: tariffPerKWh)
+    public func saveCSV(to url: URL, tariffPerKWh: Double, homes: [HomePlace] = []) throws {
+        let csvContent = exportCSV(tariffPerKWh: tariffPerKWh, homes: homes)
         try csvContent.write(to: url, atomically: true, encoding: .utf8)
     }
 }

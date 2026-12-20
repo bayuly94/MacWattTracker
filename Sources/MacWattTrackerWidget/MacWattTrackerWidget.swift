@@ -145,7 +145,8 @@ struct MediumWidgetView: View {
                         Image(systemName: "bolt.fill")
                             .font(.system(size: 9, weight: .bold))
                             .foregroundColor(.green)
-                        Text("Charger (\(status.adapterRating)) \(status.currentLocation == "Home" ? "🏠" : "☕️")")
+                        let locBadge = status.currentLocation == "Home" ? "🏠 \(status.currentPlaceName.isEmpty ? "Home" : status.currentPlaceName)" : "☕️"
+                        Text("Charger (\(status.adapterRating)) \(locBadge)")
                             .font(.system(size: 10, weight: .semibold))
                             .foregroundColor(.green)
                     }
@@ -280,7 +281,8 @@ struct LargeWidgetView: View {
                 if status.isExternalConnected {
                     HStack(spacing: 5) {
                         Circle().fill(Color.green).frame(width: 6, height: 6)
-                        Text("Charger (\(status.adapterRating)) \(status.currentLocation == "Home" ? "🏠" : "☕️")")
+                        let locBadge = status.currentLocation == "Home" ? "🏠 \(status.currentPlaceName.isEmpty ? "Home" : status.currentPlaceName)" : "☕️"
+                        Text("Charger (\(status.adapterRating)) \(locBadge)")
                             .font(.system(size: 10, weight: .semibold))
                             .foregroundColor(.green)
                     }

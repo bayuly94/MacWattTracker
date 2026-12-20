@@ -15,7 +15,7 @@ struct MacWattTrackerApp: App {
                     Text("\(Int(round(powerMonitor.currentPlnWatt)))W")
                         .monospacedDigit()
                 } else {
-                    Image(systemName: "battery.100")
+                    Image(systemName: "bolt.slash.fill")
                         .renderingMode(.template)
                 }
             }

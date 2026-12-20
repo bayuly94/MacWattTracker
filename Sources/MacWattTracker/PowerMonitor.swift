@@ -3,6 +3,7 @@ import AppKit
 import ServiceManagement
 import WidgetKit
 import CoreLocation
+import CoreWLAN
 import MacWattTrackerCore
 
 public enum LocationType: String, Codable {
@@ -11,7 +12,7 @@ public enum LocationType: String, Codable {
 }
 
 public enum LocationMode: String, CaseIterable, Codable {
-    case auto = "Auto (Wi-Fi)"
+    case auto = "Auto (GPS & Wi-Fi)"
     case forceHome = "Always Home (🏠)"
     case forceOutside = "Always Outside (☕️)"
 }
@@ -19,41 +20,6 @@ public enum LocationMode: String, CaseIterable, Codable {
 public enum OutsidePolicy: String, CaseIterable, Codable {
     case free = "Free (Rp 0 - Won't affect home bill)"
     case pause = "Pause tracking when outside"
-}
-
-public struct LocationProfile: Codable, Identifiable, Hashable {
-    public var id: UUID
-    public var name: String
-    public var icon: String
-    public var isHomeBilling: Bool
-    public var isSystem: Bool
-
-    public init(id: UUID = UUID(), name: String, icon: String = "mappin.circle.fill", isHomeBilling: Bool = false, isSystem: Bool = false) {
-        self.id = id
-        self.name = name
-        self.icon = icon
-        self.isHomeBilling = isHomeBilling
-        self.isSystem = isSystem
-    }
-
-    enum CodingKeys: String, CodingKey {
-        case id, name, icon, isHomeBilling, isSystem
-    }
-
-    public init(from decoder: Decoder) throws {
-        let container = try decoder.container(keyedBy: CodingKeys.self)
-        self.id = try container.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
-        self.name = try container.decode(String.self, forKey: .name)
-        self.icon = try container.decodeIfPresent(String.self, forKey: .icon) ?? "mappin.circle.fill"
-        self.isHomeBilling = try container.decodeIfPresent(Bool.self, forKey: .isHomeBilling) ?? false
-        self.isSystem = try container.decodeIfPresent(Bool.self, forKey: .isSystem) ?? false
-    }
-
-    public static let defaultProfiles: [LocationProfile] = [
-        LocationProfile(name: "Home", icon: "house.fill", isHomeBilling: true, isSystem: true),
-        LocationProfile(name: "Outside", icon: "cup.and.saucer.fill", isHomeBilling: false, isSystem: true),
-        LocationProfile(name: "Office", icon: "building.2.fill", isHomeBilling: false, isSystem: false)
-    ]
 }
 
 /// Kelas utama pemantau konsumsi daya listrik real-time dari stopkontak (PLN)
@@ -76,33 +42,47 @@ public final class PowerMonitor: ObservableObject {
     @Published public var monthActiveSeconds: Int = 0
     @Published public var isLaunchAtLogin: Bool = false
 
-    // MARK: - Location & Profile Tracking
+    // MARK: - Multi-Home Places Tracking
+    @Published public var homePlaces: [HomePlace] = []
+    @Published public var activeHomePlace: HomePlace? = nil
+    @Published public var currentPlaceName: String = "Home"
     @Published public var currentSSID: String? = nil
     @Published public var currentLocation: LocationType = .home
-    @Published public var activeProfileName: String = "Home"
-    @Published public var profiles: [LocationProfile] = []
-    @Published public var wifiProfileMap: [String: String] = [:]
-    @Published public var lastPromptedSSID: String? = nil
 
     // MARK: - GPS Location & Safe Radius Detection
-    @Published public var homeLatitude: Double? = nil
-    @Published public var homeLongitude: Double? = nil
-    @Published public var homeRadiusMeters: Double = 150.0
     @Published public var currentLatitude: Double? = nil
     @Published public var currentLongitude: Double? = nil
     @Published public var distanceFromHome: Double? = nil
     @Published public var isGpsActive: Bool = false
 
-    public var allAvailableProfiles: [LocationProfile] {
-        profiles
-    }
-
-    @Published public var homeWifiNetworks: [String] {
-        didSet {
-            UserDefaults.standard.set(homeWifiNetworks, forKey: "homeWifiNetworks")
-            updateCurrentLocation()
+    public var homeLatitude: Double? {
+        get { activeHomePlace?.latitude ?? homePlaces.first?.latitude }
+        set {
+            if let targetId = activeHomePlace?.id ?? homePlaces.first?.id {
+                setGPSForHome(placeId: targetId, latitude: newValue ?? 0.0, longitude: homeLongitude ?? 0.0)
+            }
         }
     }
+    public var homeLongitude: Double? {
+        get { activeHomePlace?.longitude ?? homePlaces.first?.longitude }
+        set {
+            if let targetId = activeHomePlace?.id ?? homePlaces.first?.id {
+                setGPSForHome(placeId: targetId, latitude: homeLatitude ?? 0.0, longitude: newValue ?? 0.0)
+            }
+        }
+    }
+    public var homeRadiusMeters: Double {
+        get { activeHomePlace?.radiusMeters ?? homePlaces.first?.radiusMeters ?? 150.0 }
+        set {
+            if let targetId = activeHomePlace?.id ?? homePlaces.first?.id {
+                setRadiusForHome(placeId: targetId, meters: newValue)
+            }
+        }
+    }
+    public var homeWifiNetworks: [String] {
+        homePlaces.flatMap { $0.wifiSSIDs }
+    }
+
     @Published public var locationMode: LocationMode {
         didSet {
             UserDefaults.standard.set(locationMode.rawValue, forKey: "locationMode")
@@ -131,59 +111,73 @@ public final class PowerMonitor: ObservableObject {
     private var lastSampleTime: Date?
     private let sampleInterval: TimeInterval = 5.0
     private let samplingQueue = DispatchQueue(label: "com.macwatttracker.sampling", qos: .userInitiated)
+    private var consecutiveFailedSSIDSamples: Int = 0
 
     // MARK: - Inisialisasi
     private init() {
         // Ambil pengaturan yang tersimpan atau nilai default Rp 1.444,70 / kWh (PLN Golongan R-1)
         let savedTariff = UserDefaults.standard.double(forKey: "tariffPerKWh")
+        let initialTariff: Double
         if savedTariff <= 0 || savedTariff == 1550.0 {
-            self.tariffPerKWh = 1444.70
+            initialTariff = 1444.70
             UserDefaults.standard.set(1444.70, forKey: "tariffPerKWh")
         } else {
-            self.tariffPerKWh = savedTariff
+            initialTariff = savedTariff
+        }
+        self.tariffPerKWh = initialTariff
+
+        // Load HomePlaces
+        if let data = UserDefaults.standard.data(forKey: "savedHomePlaces"),
+           let saved = try? JSONDecoder().decode([HomePlace].self, from: data),
+           !saved.isEmpty {
+            self.homePlaces = saved
+        } else {
+            var savedHomeWifis = UserDefaults.standard.stringArray(forKey: "homeWifiNetworks") ?? []
+            if let legacyMap = UserDefaults.standard.dictionary(forKey: "wifiProfileMap") as? [String: String] {
+                for (ssid, profileName) in legacyMap where profileName == "Home" && ssid != "<redacted>" && !savedHomeWifis.contains(ssid) {
+                    savedHomeWifis.append(ssid)
+                }
+            }
+            savedHomeWifis.removeAll(where: { $0 == "<redacted>" })
+
+            var lat: Double? = nil
+            var lon: Double? = nil
+            if UserDefaults.standard.object(forKey: "homeLatitude") != nil {
+                lat = UserDefaults.standard.double(forKey: "homeLatitude")
+                lon = UserDefaults.standard.double(forKey: "homeLongitude")
+            }
+            let rad = UserDefaults.standard.double(forKey: "homeRadiusMeters")
+            let initialRadius = rad > 0 ? rad : 150.0
+
+            let defaultHome = HomePlace(
+                name: "Rumah Utama",
+                tariffPerKWh: initialTariff,
+                wifiSSIDs: savedHomeWifis,
+                latitude: lat,
+                longitude: lon,
+                radiusMeters: initialRadius
+            )
+            let initialHomes = [defaultHome]
+            self.homePlaces = initialHomes
+            if let data = try? JSONEncoder().encode(initialHomes) {
+                UserDefaults.standard.set(data, forKey: "savedHomePlaces")
+            }
         }
 
-        // Load Location Preferences
-        self.homeWifiNetworks = UserDefaults.standard.stringArray(forKey: "homeWifiNetworks") ?? []
         let rawMode = UserDefaults.standard.string(forKey: "locationMode") ?? ""
         self.locationMode = LocationMode(rawValue: rawMode) ?? .auto
         let rawPolicy = UserDefaults.standard.string(forKey: "outsidePolicy") ?? ""
         self.outsidePolicy = OutsidePolicy(rawValue: rawPolicy) ?? .free
 
-        // Load profiles
-        if let data = UserDefaults.standard.data(forKey: "savedProfiles"),
-           let saved = try? JSONDecoder().decode([LocationProfile].self, from: data),
-           !saved.isEmpty {
-            self.profiles = saved
-        } else {
-            var initial = LocationProfile.defaultProfiles
-            if let legacyData = UserDefaults.standard.data(forKey: "customProfiles"),
-               let legacyProfiles = try? JSONDecoder().decode([LocationProfile].self, from: legacyData) {
-                for lp in legacyProfiles {
-                    if !initial.contains(where: { $0.name.lowercased() == lp.name.lowercased() }) {
-                        initial.append(lp)
-                    }
-                }
-            }
-            self.profiles = initial
-            if let initialData = try? JSONEncoder().encode(initial) {
-                UserDefaults.standard.set(initialData, forKey: "savedProfiles")
-            }
-        }
-
-        // Load wifiProfileMap
-        self.wifiProfileMap = UserDefaults.standard.dictionary(forKey: "wifiProfileMap") as? [String: String] ?? [:]
-
-        // Load Home GPS & Safe Radius
-        if UserDefaults.standard.object(forKey: "homeLatitude") != nil {
-            self.homeLatitude = UserDefaults.standard.double(forKey: "homeLatitude")
-            self.homeLongitude = UserDefaults.standard.double(forKey: "homeLongitude")
-        }
-        let savedRadius = UserDefaults.standard.double(forKey: "homeRadiusMeters")
-        self.homeRadiusMeters = savedRadius > 0 ? savedRadius : 150.0
-
         let todayStr = Self.formatDateKey(Date())
         self.todayRecord = historyStore.getRecord(for: todayStr)
+
+        // Auto-repair today's record if erroneous outside energy accumulated while in Always Home mode
+        if self.locationMode == .forceHome && self.todayRecord.outsideWh > 0 {
+            self.todayRecord.homeWh += self.todayRecord.outsideWh
+            self.todayRecord.outsideWh = 0.0
+            self.historyStore.updateRecord(self.todayRecord)
+        }
 
         registerSleepWakeNotifications()
         refreshMonthlyAndHistory()
@@ -241,9 +235,12 @@ public final class PowerMonitor: ObservableObject {
     }
 
     // MARK: - Eksekusi ioreg & Parsing
-    public func samplePower() {
+    public func samplePower(completion: (() -> Void)? = nil) {
         samplingQueue.async { [weak self] in
-            guard let self = self else { return }
+            guard let self = self else {
+                DispatchQueue.main.async { completion?() }
+                return
+            }
 
             let process = Process()
             process.executableURL = URL(fileURLWithPath: "/usr/sbin/ioreg")
@@ -260,16 +257,20 @@ public final class PowerMonitor: ObservableObject {
                 process.waitUntilExit()
 
                 let data = pipe.fileHandleForReading.readDataToEndOfFile()
-                guard let output = String(data: data, encoding: .utf8) else { return }
+                guard let output = String(data: data, encoding: .utf8) else {
+                    DispatchQueue.main.async { completion?() }
+                    return
+                }
 
-                self.processIoregOutput(output, detectedSSID: detectedSSID)
+                self.processIoregOutput(output, detectedSSID: detectedSSID, completion: completion)
             } catch {
                 print("[MacWattTracker] Gagal menjalankan /usr/sbin/ioreg: \(error)")
+                DispatchQueue.main.async { completion?() }
             }
         }
     }
 
-    private func processIoregOutput(_ output: String, detectedSSID: String?) {
+    private func processIoregOutput(_ output: String, detectedSSID: String?, completion: (() -> Void)? = nil) {
         let now = Date()
         let todayStr = Self.formatDateKey(now)
 
@@ -282,7 +283,15 @@ public final class PowerMonitor: ObservableObject {
         DispatchQueue.main.async { [weak self] in
             guard let self = self else { return }
 
-            self.currentSSID = detectedSSID
+            if let ssid = detectedSSID, !ssid.isEmpty {
+                self.consecutiveFailedSSIDSamples = 0
+                self.currentSSID = ssid
+            } else {
+                self.consecutiveFailedSSIDSamples += 1
+                if self.consecutiveFailedSSIDSamples >= 3 {
+                    self.currentSSID = nil
+                }
+            }
             self.updateCurrentLocation()
 
             // Periksa pergantian hari kalender
@@ -311,6 +320,10 @@ public final class PowerMonitor: ObservableObject {
                             let energyWh = plnWatt * (dt / 3600.0)
                             if self.currentLocation == .home {
                                 self.todayRecord.homeWh += energyWh
+                                let targetHomeId = self.activeHomePlace?.id.uuidString ?? self.homePlaces.first?.id.uuidString
+                                if let hid = targetHomeId {
+                                    self.todayRecord.homeWhByPlace[hid, default: 0.0] += energyWh
+                                }
                             } else {
                                 self.todayRecord.outsideWh += energyWh
                             }
@@ -348,6 +361,7 @@ public final class PowerMonitor: ObservableObject {
             }
 
             self.refreshMonthlyAndHistory()
+            completion?()
         }
     }
 
@@ -391,237 +405,237 @@ public final class PowerMonitor: ObservableObject {
     // MARK: - Location & GPS Management
 
     public func updateCurrentLocation() {
-        // 1. If GPS is active and Home coordinates are configured, use GPS with safe radius
-        if let currentLat = currentLatitude, let currentLon = currentLongitude,
-           let homeLat = homeLatitude, let homeLon = homeLongitude {
-            let homeLoc = CLLocation(latitude: homeLat, longitude: homeLon)
-            let currentLoc = CLLocation(latitude: currentLat, longitude: currentLon)
-            let dist = currentLoc.distance(from: homeLoc)
-            self.distanceFromHome = dist
+        // 1. Manual Override: Force Location Mode
+        if locationMode == .forceHome {
+            currentLocation = .home
+            activeHomePlace = homePlaces.first
+            currentPlaceName = activeHomePlace?.name ?? "Home"
+            return
+        } else if locationMode == .forceOutside {
+            currentLocation = .outside
+            activeHomePlace = nil
+            currentPlaceName = "Outside"
+            return
+        }
 
-            if dist <= homeRadiusMeters {
+        // 2. Wi-Fi SSID Match across all homes
+        if let ssid = currentSSID, !ssid.isEmpty {
+            if let matchedHome = homePlaces.first(where: { $0.wifiSSIDs.contains(ssid) }) {
                 currentLocation = .home
-                activeProfileName = "Home"
-            } else {
-                currentLocation = .outside
-                activeProfileName = "Outside"
+                activeHomePlace = matchedHome
+                currentPlaceName = matchedHome.name
+
+                if let currentLat = currentLatitude, let currentLon = currentLongitude,
+                   let hLat = matchedHome.latitude, let hLon = matchedHome.longitude {
+                    let homeLoc = CLLocation(latitude: hLat, longitude: hLon)
+                    let currentLoc = CLLocation(latitude: currentLat, longitude: currentLon)
+                    self.distanceFromHome = currentLoc.distance(from: homeLoc)
+                }
+                return
             }
-            return
         }
 
-        // 2. Fallback if GPS is still acquiring or not authorized
-        guard let ssid = currentSSID, !ssid.isEmpty else {
-            activeProfileName = "Outside"
-            currentLocation = .outside
-            return
+        // 3. GPS Lat/Long Safe Radius Match across all homes
+        if let currentLat = currentLatitude, let currentLon = currentLongitude {
+            let currentLoc = CLLocation(latitude: currentLat, longitude: currentLon)
+            let accuracy = LocationManager.shared.lastLocation?.horizontalAccuracy ?? 0.0
+            let accuracyBuffer = (accuracy > 0) ? min(max(accuracy - 50.0, 0.0), 100.0) : 0.0
+
+            var candidates: [(home: HomePlace, dist: Double)] = []
+            for home in homePlaces {
+                if let hLat = home.latitude, let hLon = home.longitude {
+                    let homeLoc = CLLocation(latitude: hLat, longitude: hLon)
+                    let dist = currentLoc.distance(from: homeLoc)
+                    let effectiveRadius = home.radiusMeters + accuracyBuffer
+                    if dist <= effectiveRadius {
+                        candidates.append((home, dist))
+                    }
+                }
+            }
+
+            if let nearest = candidates.min(by: { $0.dist < $1.dist }) {
+                currentLocation = .home
+                activeHomePlace = nearest.home
+                currentPlaceName = nearest.home.name
+                self.distanceFromHome = nearest.dist
+                return
+            }
         }
 
-        if let assignedName = wifiProfileMap[ssid] {
-            activeProfileName = assignedName
-            let isHome = (assignedName == "Home")
-            currentLocation = isHome ? .home : .outside
-        } else {
-            activeProfileName = "Outside"
-            currentLocation = .outside
+        // 4. Fallback: Outside
+        currentLocation = .outside
+        activeHomePlace = nil
+        currentPlaceName = "Outside"
+    }
+
+    // MARK: - Multi-Home CRUD Operations
+
+    public func saveHomePlaces() {
+        if let data = try? JSONEncoder().encode(homePlaces) {
+            UserDefaults.standard.set(data, forKey: "savedHomePlaces")
+        }
+        updateCurrentLocation()
+    }
+
+    @discardableResult
+    public func addHomePlace(name: String, tariff: Double = 1444.70) -> HomePlace {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let finalName = trimmed.isEmpty ? "Rumah \(homePlaces.count + 1)" : trimmed
+        let newHome = HomePlace(name: finalName, tariffPerKWh: tariff)
+        homePlaces.append(newHome)
+        saveHomePlaces()
+        return newHome
+    }
+
+    public func updateHomePlace(_ place: HomePlace) {
+        guard let index = homePlaces.firstIndex(where: { $0.id == place.id }) else { return }
+        homePlaces[index] = place
+        saveHomePlaces()
+        if activeHomePlace?.id == place.id {
+            activeHomePlace = place
+            currentPlaceName = place.name
         }
     }
 
-    // MARK: - GPS Home & Safe Radius Controls
+    public func deleteHomePlace(id: UUID) {
+        guard homePlaces.count > 1 else { return }
+        homePlaces.removeAll(where: { $0.id == id })
+        if activeHomePlace?.id == id {
+            activeHomePlace = homePlaces.first
+            currentPlaceName = activeHomePlace?.name ?? "Home"
+        }
+        saveHomePlaces()
+    }
 
-    public func setHomeLocationToCurrent() {
-        guard let loc = LocationManager.shared.lastLocation else {
+    public func toggleCurrentWifiForHome(placeId: UUID) {
+        guard let ssid = currentSSID, !ssid.isEmpty, let index = homePlaces.firstIndex(where: { $0.id == placeId }) else { return }
+        if homePlaces[index].wifiSSIDs.contains(ssid) {
+            homePlaces[index].wifiSSIDs.removeAll(where: { $0 == ssid })
+        } else {
+            for i in 0..<homePlaces.count {
+                homePlaces[i].wifiSSIDs.removeAll(where: { $0 == ssid })
+            }
+            homePlaces[index].wifiSSIDs.append(ssid)
+        }
+        saveHomePlaces()
+    }
+
+    public func removeWifiFromHome(placeId: UUID, ssid: String) {
+        guard let index = homePlaces.firstIndex(where: { $0.id == placeId }) else { return }
+        homePlaces[index].wifiSSIDs.removeAll(where: { $0 == ssid })
+        saveHomePlaces()
+    }
+
+    public func setGPSForHome(placeId: UUID, latitude: Double, longitude: Double, radius: Double? = nil) {
+        guard let index = homePlaces.firstIndex(where: { $0.id == placeId }) else { return }
+        homePlaces[index].latitude = latitude
+        homePlaces[index].longitude = longitude
+        if let r = radius {
+            homePlaces[index].radiusMeters = r
+        }
+        saveHomePlaces()
+    }
+
+    public func setGPSForHomeToCurrent(placeId: UUID) {
+        guard let loc = LocationManager.shared.lastLocation, loc.horizontalAccuracy >= 0 else {
             LocationManager.shared.requestPermission()
             return
         }
-        setHomeLocation(latitude: loc.coordinate.latitude, longitude: loc.coordinate.longitude)
+        setGPSForHome(placeId: placeId, latitude: loc.coordinate.latitude, longitude: loc.coordinate.longitude)
+    }
+
+    public func resetGPSForHome(placeId: UUID) {
+        guard let index = homePlaces.firstIndex(where: { $0.id == placeId }) else { return }
+        homePlaces[index].latitude = nil
+        homePlaces[index].longitude = nil
+        saveHomePlaces()
+    }
+
+    public func setRadiusForHome(placeId: UUID, meters: Double) {
+        guard let index = homePlaces.firstIndex(where: { $0.id == placeId }) else { return }
+        homePlaces[index].radiusMeters = meters
+        saveHomePlaces()
+    }
+
+    public func isWifiInHome(placeId: UUID, ssid: String) -> Bool {
+        guard let home = homePlaces.first(where: { $0.id == placeId }) else { return false }
+        return home.wifiSSIDs.contains(ssid)
+    }
+
+    // MARK: - Legacy Helper Controls
+
+    public func setHomeLocationToCurrent() {
+        if let targetId = activeHomePlace?.id ?? homePlaces.first?.id {
+            setGPSForHomeToCurrent(placeId: targetId)
+        }
     }
 
     public func setHomeLocation(latitude: Double, longitude: Double) {
-        self.homeLatitude = latitude
-        self.homeLongitude = longitude
-        UserDefaults.standard.set(latitude, forKey: "homeLatitude")
-        UserDefaults.standard.set(longitude, forKey: "homeLongitude")
-        if let current = LocationManager.shared.lastLocation {
-            handleGPSLocationUpdate(current)
-        } else {
-            updateCurrentLocation()
+        if let targetId = activeHomePlace?.id ?? homePlaces.first?.id {
+            setGPSForHome(placeId: targetId, latitude: latitude, longitude: longitude)
         }
     }
 
     public func resetHomeLocation() {
-        self.homeLatitude = nil
-        self.homeLongitude = nil
-        self.distanceFromHome = nil
-        UserDefaults.standard.removeObject(forKey: "homeLatitude")
-        UserDefaults.standard.removeObject(forKey: "homeLongitude")
-        updateCurrentLocation()
+        if let targetId = activeHomePlace?.id ?? homePlaces.first?.id {
+            resetGPSForHome(placeId: targetId)
+        }
     }
 
     public func setHomeRadius(meters: Double) {
-        self.homeRadiusMeters = meters
-        UserDefaults.standard.set(meters, forKey: "homeRadiusMeters")
-        if let current = LocationManager.shared.lastLocation {
-            handleGPSLocationUpdate(current)
-        } else {
-            updateCurrentLocation()
+        if let targetId = activeHomePlace?.id ?? homePlaces.first?.id {
+            setRadiusForHome(placeId: targetId, meters: meters)
         }
     }
 
     public func handleGPSLocationUpdate(_ location: CLLocation) {
+        guard location.horizontalAccuracy >= 0 else { return }
+
         self.isGpsActive = true
         self.currentLatitude = location.coordinate.latitude
         self.currentLongitude = location.coordinate.longitude
 
-        // First time setup: Automatically calibrate first detected location as Home!
-        if homeLatitude == nil || homeLongitude == nil {
-            setHomeLocation(latitude: location.coordinate.latitude, longitude: location.coordinate.longitude)
-            self.currentLocation = .home
-            self.activeProfileName = "Home"
-            self.distanceFromHome = 0.0
+        // First time setup: Automatically calibrate first home if coordinates are missing
+        if let first = homePlaces.first, first.latitude == nil || first.longitude == nil {
+            if location.horizontalAccuracy <= 150.0 {
+                setGPSForHome(placeId: first.id, latitude: location.coordinate.latitude, longitude: location.coordinate.longitude)
+                self.distanceFromHome = 0.0
+            }
+            updateCurrentLocation()
             return
         }
 
-        guard let homeLat = homeLatitude, let homeLon = homeLongitude else { return }
-        let homeLoc = CLLocation(latitude: homeLat, longitude: homeLon)
-        let dist = location.distance(from: homeLoc)
-        self.distanceFromHome = dist
-
-        // Safe radius check: Within radius -> Home (PLN rate), Outside -> Free
-        if dist <= homeRadiusMeters {
-            self.currentLocation = .home
-            self.activeProfileName = "Home"
-        } else {
-            self.currentLocation = .outside
-            self.activeProfileName = "Outside"
-        }
-    }
-
-    // MARK: - Profile CRUD Operations
-
-    @discardableResult
-    public func addProfile(name: String, isHomeBilling: Bool) -> Bool {
-        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return false }
-        guard !profiles.contains(where: { $0.name.lowercased() == trimmed.lowercased() }) else { return false }
-
-        let icon = isHomeBilling ? "house.fill" : "cup.and.saucer.fill"
-        let newProfile = LocationProfile(name: trimmed, icon: icon, isHomeBilling: isHomeBilling, isSystem: false)
-        profiles.append(newProfile)
-        saveProfiles()
-        return true
-    }
-
-    public func addCustomProfile(name: String, isHomeBilling: Bool) {
-        _ = addProfile(name: name, isHomeBilling: isHomeBilling)
-    }
-
-    @discardableResult
-    public func updateProfile(id: UUID, newName: String, isHomeBilling: Bool) -> Bool {
-        let trimmed = newName.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return false }
-        guard let index = profiles.firstIndex(where: { $0.id == id }) else { return false }
-
-        let oldName = profiles[index].name
-        if trimmed.lowercased() != oldName.lowercased() {
-            if profiles.contains(where: { $0.id != id && $0.name.lowercased() == trimmed.lowercased() }) {
-                return false
-            }
-        }
-
-        let icon = isHomeBilling ? "house.fill" : "cup.and.saucer.fill"
-        profiles[index].name = trimmed
-        profiles[index].icon = icon
-        profiles[index].isHomeBilling = isHomeBilling
-        saveProfiles()
-
-        if oldName != trimmed {
-            var mapChanged = false
-            for (ssid, pName) in wifiProfileMap where pName == oldName {
-                wifiProfileMap[ssid] = trimmed
-                mapChanged = true
-            }
-            if mapChanged {
-                UserDefaults.standard.set(wifiProfileMap, forKey: "wifiProfileMap")
-            }
-
-            if activeProfileName == oldName {
-                activeProfileName = trimmed
-            }
-        }
-
-        if activeProfileName == trimmed {
-            currentLocation = isHomeBilling ? .home : .outside
-        }
-
-        return true
-    }
-
-    public func deleteProfile(id: UUID) {
-        guard let index = profiles.firstIndex(where: { $0.id == id }) else { return }
-        let profile = profiles[index]
-        guard !profile.isSystem else { return }
-
-        let oldName = profile.name
-        profiles.remove(at: index)
-        saveProfiles()
-
-        var changed = false
-        for (ssid, pName) in wifiProfileMap where pName == oldName {
-            wifiProfileMap[ssid] = "Outside"
-            changed = true
-        }
-        if changed {
-            UserDefaults.standard.set(wifiProfileMap, forKey: "wifiProfileMap")
-        }
-
-        if activeProfileName == oldName {
-            activeProfileName = "Outside"
-            currentLocation = .outside
+        if let active = activeHomePlace ?? homePlaces.first,
+           let hLat = active.latitude, let hLon = active.longitude {
+            let homeLoc = CLLocation(latitude: hLat, longitude: hLon)
+            self.distanceFromHome = location.distance(from: homeLoc)
         }
 
         updateCurrentLocation()
     }
 
-    public func deleteCustomProfile(name: String) {
-        if let p = profiles.first(where: { $0.name == name }) {
-            deleteProfile(id: p.id)
+    public func distance(to place: HomePlace) -> Double? {
+        guard let lat = place.latitude, let lon = place.longitude,
+              let currentLoc = LocationManager.shared.lastLocation else { return nil }
+        return currentLoc.distance(from: CLLocation(latitude: lat, longitude: lon))
+    }
+
+    public func reallocateTodayOutsideToHome() {
+        if todayRecord.outsideWh > 0 {
+            todayRecord.homeWh += todayRecord.outsideWh
+            todayRecord.outsideWh = 0.0
+            historyStore.updateRecord(todayRecord)
+            refreshMonthlyAndHistory()
         }
-    }
-
-    public func saveProfiles() {
-        if let data = try? JSONEncoder().encode(profiles) {
-            UserDefaults.standard.set(data, forKey: "savedProfiles")
-        }
-    }
-
-    public func saveCustomProfiles() {
-        saveProfiles()
-    }
-
-    public func assignProfile(_ profileName: String, forSSID ssid: String) {
-        wifiProfileMap[ssid] = profileName
-        UserDefaults.standard.set(wifiProfileMap, forKey: "wifiProfileMap")
-        updateCurrentLocation()
-    }
-
-    public func unassignWifi(ssid: String) {
-        wifiProfileMap.removeValue(forKey: ssid)
-        UserDefaults.standard.set(wifiProfileMap, forKey: "wifiProfileMap")
-        updateCurrentLocation()
-    }
-
-    public func applyProfileTemporarily(_ profileName: String) {
-        activeProfileName = profileName
-        let profile = allAvailableProfiles.first(where: { $0.name == profileName })
-        currentLocation = (profile?.isHomeBilling ?? (profileName == "Home")) ? .home : .outside
-    }
-
-    public func openProfileDialogForCurrentWifi() {
-        guard let ssid = currentSSID else { return }
-        WifiProfileDialogManager.shared.showDialog(ssid: ssid)
     }
 
     public static func detectCurrentSSID() -> String? {
+        // 1. Primary: CoreWLAN (returns real SSID when Location Services is authorized)
+        if let ssid = CWWiFiClient.shared().interface()?.ssid(), !ssid.isEmpty, ssid != "<redacted>" {
+            return ssid
+        }
+
+        // 2. Fallback: ipconfig getsummary (filter out macOS <redacted> placeholder)
         for iface in ["en0", "en1"] {
             let process = Process()
             process.executableURL = URL(fileURLWithPath: "/usr/sbin/ipconfig")
@@ -641,7 +655,7 @@ public final class PowerMonitor: ObservableObject {
                         let trimmed = line.trimmingCharacters(in: .whitespaces)
                         if trimmed.hasPrefix("SSID : ") {
                             let ssid = String(trimmed.dropFirst("SSID : ".count)).trimmingCharacters(in: .whitespaces)
-                            if !ssid.isEmpty {
+                            if !ssid.isEmpty && ssid != "<redacted>" {
                                 return ssid
                             }
                         }
@@ -660,22 +674,28 @@ public final class PowerMonitor: ObservableObject {
     }
 
     public func toggleCurrentWifiAsHome() {
-        guard let ssid = currentSSID else { return }
-        if homeWifiNetworks.contains(ssid) {
-            homeWifiNetworks.removeAll(where: { $0 == ssid })
-        } else {
-            homeWifiNetworks.append(ssid)
+        guard currentSSID != nil else { return }
+        if let targetId = activeHomePlace?.id ?? homePlaces.first?.id {
+            toggleCurrentWifiForHome(placeId: targetId)
         }
     }
 
     public func addHomeWifi(_ ssid: String) {
         let trimmed = ssid.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, !homeWifiNetworks.contains(trimmed) else { return }
-        homeWifiNetworks.append(trimmed)
+        guard !trimmed.isEmpty else { return }
+        if let targetId = activeHomePlace?.id ?? homePlaces.first?.id {
+            if !isWifiInHome(placeId: targetId, ssid: trimmed) {
+                guard let index = homePlaces.firstIndex(where: { $0.id == targetId }) else { return }
+                homePlaces[index].wifiSSIDs.append(trimmed)
+                saveHomePlaces()
+            }
+        }
     }
 
     public func removeHomeWifi(_ ssid: String) {
-        homeWifiNetworks.removeAll(where: { $0 == ssid })
+        for place in homePlaces {
+            removeWifiFromHome(placeId: place.id, ssid: ssid)
+        }
     }
 
     public func cycleLocationMode() {
@@ -702,12 +722,13 @@ public final class PowerMonitor: ObservableObject {
     }
 
     private func saveLiveStatusSnapshot() {
+        let yearMonth = Self.formatYearMonthKey(Date())
         let recent = historyRecords.prefix(5).map { r in
             RecentDaySummary(
                 date: r.date,
                 label: r.friendlyDateLabel,
                 kwh: r.homeKWh,
-                cost: r.calculateHomeCost(tariffPerKWh: tariffPerKWh)
+                cost: r.calculateTotalCost(homes: homePlaces)
             )
         }
 
@@ -717,21 +738,22 @@ public final class PowerMonitor: ObservableObject {
             systemLoadWatt: systemLoadWatt,
             adapterRating: displayAdapterRating,
             currentLocation: currentLocation.rawValue,
+            currentPlaceName: currentPlaceName,
             currentSSID: currentSSID,
             todayWh: todayRecord.totalWh,
             todayHomeWh: todayRecord.homeWh,
             todayOutsideWh: todayRecord.outsideWh,
             todayKWh: todayRecord.totalKWh,
-            todayCost: todayRecord.calculateHomeCost(tariffPerKWh: tariffPerKWh),
+            todayCost: todayRecord.calculateTotalCost(homes: homePlaces),
             todayDuration: todayRecord.formattedDuration,
             todayPeakWatt: todayRecord.peakWatt,
             monthWh: monthTotalWh,
             monthHomeWh: monthHomeWh,
             monthOutsideWh: monthOutsideWh,
             monthKWh: monthTotalWh / 1000.0,
-            monthCost: (monthHomeWh / 1000.0) * tariffPerKWh,
+            monthCost: historyStore.monthlyHomeCost(for: yearMonth, homes: homePlaces),
             monthDuration: formatDuration(seconds: monthActiveSeconds),
-            tariffPerKWh: tariffPerKWh,
+            tariffPerKWh: activeHomePlace?.tariffPerKWh ?? tariffPerKWh,
             recentHistory: Array(recent),
             updatedAt: Date()
         )
@@ -748,7 +770,7 @@ public final class PowerMonitor: ObservableObject {
     }
 
     public func exportCSV(to url: URL) throws {
-        try historyStore.saveCSV(to: url, tariffPerKWh: tariffPerKWh)
+        try historyStore.saveCSV(to: url, tariffPerKWh: tariffPerKWh, homes: homePlaces)
     }
 
     // MARK: - Formatters & Display Helpers
@@ -764,22 +786,24 @@ public final class PowerMonitor: ObservableObject {
     }
 
     public var formattedTariff: String {
+        let currentTariff = activeHomePlace?.tariffPerKWh ?? tariffPerKWh
         let formatter = NumberFormatter()
         formatter.numberStyle = .decimal
         formatter.groupingSeparator = "."
         formatter.decimalSeparator = ","
         formatter.minimumFractionDigits = 2
         formatter.maximumFractionDigits = 2
-        return formatter.string(from: NSNumber(value: tariffPerKWh)) ?? String(format: "%.2f", tariffPerKWh)
+        return formatter.string(from: NSNumber(value: currentTariff)) ?? String(format: "%.2f", currentTariff)
     }
 
     public var formattedTodayCost: String {
-        let cost = todayRecord.calculateHomeCost(tariffPerKWh: tariffPerKWh)
+        let cost = todayRecord.calculateTotalCost(homes: homePlaces)
         return formatCurrency(cost)
     }
 
     public var formattedMonthCost: String {
-        let cost = (monthHomeWh / 1000.0) * tariffPerKWh
+        let yearMonth = Self.formatYearMonthKey(Date())
+        let cost = historyStore.monthlyHomeCost(for: yearMonth, homes: homePlaces)
         return formatCurrency(cost)
     }
 

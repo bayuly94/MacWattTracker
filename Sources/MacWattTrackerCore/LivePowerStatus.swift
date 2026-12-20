@@ -7,6 +7,7 @@ public struct LivePowerStatus: Codable {
     public let systemLoadWatt: Double
     public let adapterRating: String
     public let currentLocation: String
+    public let currentPlaceName: String
     public let currentSSID: String?
     public let todayWh: Double
     public let todayHomeWh: Double
@@ -31,6 +32,7 @@ public struct LivePowerStatus: Codable {
         systemLoadWatt: Double,
         adapterRating: String,
         currentLocation: String = "Home",
+        currentPlaceName: String? = nil,
         currentSSID: String? = nil,
         todayWh: Double,
         todayHomeWh: Double? = nil,
@@ -54,6 +56,7 @@ public struct LivePowerStatus: Codable {
         self.systemLoadWatt = systemLoadWatt
         self.adapterRating = adapterRating
         self.currentLocation = currentLocation
+        self.currentPlaceName = currentPlaceName ?? currentLocation
         self.currentSSID = currentSSID
         self.todayWh = todayWh
         self.todayHomeWh = todayHomeWh ?? todayWh
@@ -71,6 +74,42 @@ public struct LivePowerStatus: Codable {
         self.tariffPerKWh = tariffPerKWh
         self.recentHistory = recentHistory
         self.updatedAt = updatedAt
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case isExternalConnected, currentPlnWatt, systemLoadWatt, adapterRating
+        case currentLocation, currentPlaceName, currentSSID
+        case todayWh, todayHomeWh, todayOutsideWh, todayKWh, todayCost, todayDuration, todayPeakWatt
+        case monthWh, monthHomeWh, monthOutsideWh, monthKWh, monthCost, monthDuration
+        case tariffPerKWh, recentHistory, updatedAt
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.isExternalConnected = try container.decode(Bool.self, forKey: .isExternalConnected)
+        self.currentPlnWatt = try container.decode(Double.self, forKey: .currentPlnWatt)
+        self.systemLoadWatt = try container.decode(Double.self, forKey: .systemLoadWatt)
+        self.adapterRating = try container.decode(String.self, forKey: .adapterRating)
+        let loc = try container.decodeIfPresent(String.self, forKey: .currentLocation) ?? "Home"
+        self.currentLocation = loc
+        self.currentPlaceName = try container.decodeIfPresent(String.self, forKey: .currentPlaceName) ?? loc
+        self.currentSSID = try container.decodeIfPresent(String.self, forKey: .currentSSID)
+        self.todayWh = try container.decode(Double.self, forKey: .todayWh)
+        self.todayHomeWh = try container.decodeIfPresent(Double.self, forKey: .todayHomeWh) ?? self.todayWh
+        self.todayOutsideWh = try container.decodeIfPresent(Double.self, forKey: .todayOutsideWh) ?? 0.0
+        self.todayKWh = try container.decode(Double.self, forKey: .todayKWh)
+        self.todayCost = try container.decode(Double.self, forKey: .todayCost)
+        self.todayDuration = try container.decode(String.self, forKey: .todayDuration)
+        self.todayPeakWatt = try container.decode(Double.self, forKey: .todayPeakWatt)
+        self.monthWh = try container.decode(Double.self, forKey: .monthWh)
+        self.monthHomeWh = try container.decodeIfPresent(Double.self, forKey: .monthHomeWh) ?? self.monthWh
+        self.monthOutsideWh = try container.decodeIfPresent(Double.self, forKey: .monthOutsideWh) ?? 0.0
+        self.monthKWh = try container.decode(Double.self, forKey: .monthKWh)
+        self.monthCost = try container.decode(Double.self, forKey: .monthCost)
+        self.monthDuration = try container.decode(String.self, forKey: .monthDuration)
+        self.tariffPerKWh = try container.decode(Double.self, forKey: .tariffPerKWh)
+        self.recentHistory = try container.decode([RecentDaySummary].self, forKey: .recentHistory)
+        self.updatedAt = try container.decode(Date.self, forKey: .updatedAt)
     }
 
     public static var sharedFileURL: URL {

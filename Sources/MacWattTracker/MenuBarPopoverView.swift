@@ -10,6 +10,8 @@ public struct MenuBarPopoverView: View {
     @State private var selectedTab: Int = 0
     @State private var exportMessage: String? = nil
     @State private var showingExportAlert: Bool = false
+    @State private var isRefreshing: Bool = false
+    @State private var refreshRotation: Double = 0
 
     public init(powerMonitor: PowerMonitor) {
         self.powerMonitor = powerMonitor
@@ -61,7 +63,7 @@ public struct MenuBarPopoverView: View {
                 .padding(.horizontal, 16)
                 .padding(.vertical, 8)
         }
-        .frame(width: 350, height: 560)
+        .frame(width: 350, height: 800)
         .background(Color(NSColor.windowBackgroundColor))
         .alert("Export CSV", isPresented: $showingExportAlert) {
             Button("OK", role: .cancel) { }
@@ -92,17 +94,25 @@ public struct MenuBarPopoverView: View {
                     .background(Color.green.opacity(0.12))
                     .clipShape(Capsule())
 
-                    // Location Pill (GPS Auto Detected)
-                    HStack(spacing: 4) {
-                        Text(powerMonitor.currentLocation == .home ? "🏠 Home" : "☕️ Outside")
-                            .font(.system(size: 10, weight: .bold))
-                            .foregroundColor(powerMonitor.currentLocation == .home ? .blue : .orange)
+                    // Location Mode Pill Switcher
+                    Button(action: {
+                        powerMonitor.cycleLocationMode()
+                    }) {
+                        HStack(spacing: 4) {
+                            let isHome = powerMonitor.currentLocation == .home
+                            let label = isHome ? "🏠 \(powerMonitor.currentPlaceName)" : "☕️ Outside"
+                            Text(label)
+                                .font(.system(size: 10, weight: .bold))
+                                .foregroundColor(isHome ? .blue : .orange)
+                                .lineLimit(1)
+                        }
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 4)
+                        .background(powerMonitor.currentLocation == .home ? Color.blue.opacity(0.12) : Color.orange.opacity(0.12))
+                        .clipShape(Capsule())
                     }
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 4)
-                    .background(powerMonitor.currentLocation == .home ? Color.blue.opacity(0.12) : Color.orange.opacity(0.12))
-                    .clipShape(Capsule())
-                    .help(powerMonitor.currentLocation == .home ? "Home Location (PLN Rate)" : "Outside Location (Free / Rp 0)")
+                    .buttonStyle(.plain)
+                    .help("Mode: \(powerMonitor.locationMode.rawValue) (\(powerMonitor.currentPlaceName)). Click to switch mode.")
                 } else {
                     HStack(spacing: 6) {
                         Circle()
@@ -124,11 +134,21 @@ public struct MenuBarPopoverView: View {
                 Spacer()
 
                 Button(action: {
-                    powerMonitor.samplePower()
+                    guard !isRefreshing else { return }
+                    isRefreshing = true
+                    withAnimation(.easeInOut(duration: 0.45)) {
+                        refreshRotation += 360
+                    }
+                    powerMonitor.samplePower {
+                        isRefreshing = false
+                    }
                 }) {
                     Image(systemName: "arrow.clockwise")
                         .font(.system(size: 11, weight: .medium))
-                        .foregroundColor(.secondary)
+                        .foregroundColor(isRefreshing ? .accentColor : .secondary)
+                        .rotationEffect(.degrees(refreshRotation))
+                        .frame(width: 24, height: 24)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .help("Refresh power reading now")
@@ -186,16 +206,7 @@ public struct MenuBarPopoverView: View {
                 title: "TODAY",
                 icon: "calendar",
                 cost: "Rp \(powerMonitor.formattedTodayCost)",
-                lines: powerMonitor.todayRecord.outsideWh > 0 ? [
-                    ("Home", powerMonitor.formattedKWh(wh: powerMonitor.todayRecord.homeWh)),
-                    ("Outside", "\(powerMonitor.formattedKWh(wh: powerMonitor.todayRecord.outsideWh)) (Free)"),
-                    ("Duration", powerMonitor.todayRecord.formattedDuration),
-                    ("Peak", String(format: "%.1f W", powerMonitor.todayRecord.peakWatt))
-                ] : [
-                    ("Energy", powerMonitor.formattedKWh(wh: powerMonitor.todayRecord.totalWh)),
-                    ("Duration", powerMonitor.todayRecord.formattedDuration),
-                    ("Peak", String(format: "%.1f W", powerMonitor.todayRecord.peakWatt))
-                ]
+                lines: todaySummaryLines
             )
 
             // Month Card
@@ -203,18 +214,43 @@ public struct MenuBarPopoverView: View {
                 title: "THIS MONTH",
                 icon: "chart.bar.fill",
                 cost: "Rp \(powerMonitor.formattedMonthCost)",
-                lines: powerMonitor.monthOutsideWh > 0 ? [
-                    ("Home", powerMonitor.formattedKWh(wh: powerMonitor.monthHomeWh)),
-                    ("Outside", powerMonitor.formattedKWh(wh: powerMonitor.monthOutsideWh)),
-                    ("Duration", powerMonitor.formatDuration(seconds: powerMonitor.monthActiveSeconds)),
-                    ("Rate", "Rp \(powerMonitor.formattedTariff)/kWh")
-                ] : [
-                    ("Energy", powerMonitor.formattedKWh(wh: powerMonitor.monthTotalWh)),
-                    ("Duration", powerMonitor.formatDuration(seconds: powerMonitor.monthActiveSeconds)),
-                    ("Rate", "Rp \(powerMonitor.formattedTariff)/kWh")
-                ]
+                lines: monthSummaryLines
             )
         }
+        .fixedSize(horizontal: false, vertical: true)
+    }
+
+    private var todaySummaryLines: [(String, String)] {
+        var lines: [(String, String)] = []
+        if powerMonitor.homePlaces.count > 1 {
+            for home in powerMonitor.homePlaces {
+                let wh = powerMonitor.todayRecord.whForPlace(placeId: home.id)
+                lines.append((home.name, powerMonitor.formattedKWh(wh: wh)))
+            }
+        } else {
+            lines.append(("Home", powerMonitor.formattedKWh(wh: powerMonitor.todayRecord.homeWh)))
+        }
+        lines.append(("Outside", powerMonitor.formattedKWh(wh: powerMonitor.todayRecord.outsideWh)))
+        lines.append(("Duration", powerMonitor.todayRecord.formattedDuration))
+        lines.append(("Peak", String(format: "%.1f W", powerMonitor.todayRecord.peakWatt)))
+        return lines
+    }
+
+    private var monthSummaryLines: [(String, String)] {
+        var lines: [(String, String)] = []
+        let ym = PowerMonitor.formatYearMonthKey(Date())
+        if powerMonitor.homePlaces.count > 1 {
+            for home in powerMonitor.homePlaces {
+                let wh = HistoryStore.shared.monthlyHomeWh(for: ym, placeId: home.id)
+                lines.append((home.name, powerMonitor.formattedKWh(wh: wh)))
+            }
+        } else {
+            lines.append(("Home", powerMonitor.formattedKWh(wh: powerMonitor.monthHomeWh)))
+        }
+        lines.append(("Outside", powerMonitor.formattedKWh(wh: powerMonitor.monthOutsideWh)))
+        lines.append(("Duration", powerMonitor.formatDuration(seconds: powerMonitor.monthActiveSeconds)))
+        lines.append(("Rate", "Rp \(powerMonitor.formattedTariff)/kWh"))
+        return lines
     }
 
     private func summaryCard(title: String, icon: String, cost: String, lines: [(String, String)]) -> some View {
@@ -237,6 +273,7 @@ public struct MenuBarPopoverView: View {
                     HStack {
                         Text(item.0)
                             .foregroundColor(.secondary)
+                            .lineLimit(1)
                         Spacer()
                         Text(item.1)
                             .foregroundColor(.primary)
@@ -247,7 +284,7 @@ public struct MenuBarPopoverView: View {
             }
         }
         .padding(10)
-        .frame(maxWidth: .infinity, alignment: .leading)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .background(Color(NSColor.controlBackgroundColor))
         .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
         .overlay(
@@ -320,7 +357,7 @@ public struct MenuBarPopoverView: View {
             Spacer()
 
             VStack(alignment: .trailing, spacing: 3) {
-                let homeCost = record.calculateHomeCost(tariffPerKWh: powerMonitor.tariffPerKWh)
+                let homeCost = record.calculateTotalCost(homes: powerMonitor.homePlaces)
                 Text("Rp \(powerMonitor.formatCurrency(homeCost))")
                     .font(.system(size: 12, weight: .bold, design: .rounded))
                     .foregroundColor(.primary)
@@ -345,112 +382,39 @@ public struct MenuBarPopoverView: View {
     private var settingsView: some View {
         ScrollView {
             VStack(spacing: 12) {
-                // Section 1: Location & Safe Radius (GPS)
+                // Section 1: Location & Detection Policies
                 VStack(spacing: 0) {
-                    // Row 1: Status & Real-time Distance
                     HStack {
                         VStack(alignment: .leading, spacing: 3) {
-                            Text("Location (GPS)")
+                            Text("Location Mode")
                                 .font(.system(size: 11, weight: .semibold))
-
-                            if let dist = powerMonitor.distanceFromHome {
-                                let distText = dist < 1000 ? "\(Int(dist))m from home" : String(format: "%.1f km from home", dist / 1000.0)
-                                Text(powerMonitor.currentLocation == .home ? "Inside safe radius (\(distText))" : "Outside safe radius (\(distText))")
-                                    .font(.system(size: 10))
-                                    .foregroundColor(.secondary)
-                            } else if powerMonitor.homeLatitude == nil {
-                                Text("Click button below to set home")
-                                    .font(.system(size: 10))
-                                    .foregroundColor(.secondary)
-                            } else {
-                                Text("Acquiring GPS location...")
-                                    .font(.system(size: 10))
-                                    .foregroundColor(.secondary)
-                            }
-                        }
-
-                        Spacer()
-
-                        HStack(spacing: 4) {
-                            Circle()
-                                .fill(powerMonitor.currentLocation == .home ? Color.blue : Color.orange)
-                                .frame(width: 6, height: 6)
-                            Text(powerMonitor.currentLocation == .home ? "🏠 Home" : "☕️ Outside")
-                                .font(.system(size: 11, weight: .semibold))
-                                .foregroundColor(powerMonitor.currentLocation == .home ? .blue : .orange)
-                        }
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 4)
-                        .background(Color(NSColor.controlBackgroundColor))
-                        .clipShape(Capsule())
-                    }
-                    .padding(10)
-
-                    Divider().opacity(0.4)
-
-                    // Row 2: Safe Home Radius
-                    HStack {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("Safe Home Radius")
-                                .font(.system(size: 11, weight: .semibold))
-                            Text("Covers moving room-to-room")
+                            Text(powerMonitor.locationMode.rawValue)
                                 .font(.system(size: 10))
                                 .foregroundColor(.secondary)
                         }
 
                         Spacer()
 
-                        Picker("", selection: Binding(
-                            get: { Int(powerMonitor.homeRadiusMeters) },
-                            set: { powerMonitor.setHomeRadius(meters: Double($0)) }
-                        )) {
-                            Text("50m").tag(50)
-                            Text("100m").tag(100)
-                            Text("150m").tag(150)
-                            Text("250m").tag(250)
-                            Text("500m").tag(500)
+                        Picker("", selection: $powerMonitor.locationMode) {
+                            ForEach(LocationMode.allCases, id: \.self) { mode in
+                                Text(mode.rawValue).tag(mode)
+                            }
                         }
-                        .pickerStyle(.segmented)
-                        .frame(width: 170)
+                        .pickerStyle(.menu)
+                        .frame(width: 155)
                     }
                     .padding(10)
 
                     Divider().opacity(0.4)
 
-                    // Row 3: Set Current Location as Home Button
                     HStack {
-                        Button(action: {
-                            powerMonitor.setHomeLocationToCurrent()
-                        }) {
-                            HStack(spacing: 5) {
-                                Image(systemName: "location.fill")
-                                    .font(.system(size: 10))
-                                Text(powerMonitor.homeLatitude == nil ? "Set Current Location as Home" : "Update Home to Current Location")
-                                    .font(.system(size: 11, weight: .medium))
-                            }
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("Outside Charging")
+                                .font(.system(size: 11, weight: .semibold))
+                            Text(powerMonitor.outsidePolicy == .free ? "Free (Rp 0 to home bill)" : "Pause Tracking")
+                                .font(.system(size: 10))
+                                .foregroundColor(.secondary)
                         }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-
-                        Spacer()
-
-                        if powerMonitor.homeLatitude != nil {
-                            Button("Reset") {
-                                powerMonitor.resetHomeLocation()
-                            }
-                            .buttonStyle(.plain)
-                            .font(.system(size: 10))
-                            .foregroundColor(.secondary)
-                        }
-                    }
-                    .padding(10)
-
-                    Divider().opacity(0.4)
-
-                    // Row 4: Outside Charging Policy
-                    HStack {
-                        Text("Outside Charging")
-                            .font(.system(size: 11, weight: .semibold))
 
                         Spacer()
 
@@ -466,61 +430,34 @@ public struct MenuBarPopoverView: View {
                 .background(Color(NSColor.controlBackgroundColor).opacity(0.6))
                 .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
 
-                // Section 2: Electricity Rate
-                VStack(spacing: 0) {
+                // Section 2: My Homes (Daftar Rumah & Tarif Masing-masing)
+                VStack(alignment: .leading, spacing: 8) {
                     HStack {
-                        Text("Rate (PLN)")
-                            .font(.system(size: 11, weight: .semibold))
+                        Text("MY HOMES")
+                            .font(.system(size: 10, weight: .bold))
+                            .foregroundColor(.secondary)
 
                         Spacer()
 
-                        HStack(spacing: 4) {
-                            Text("Rp")
-                                .font(.system(size: 11))
-                                .foregroundColor(.secondary)
-
-                            TextField("1444.70", value: $powerMonitor.tariffPerKWh, format: .number.precision(.fractionLength(0...2)))
-                                .textFieldStyle(.roundedBorder)
-                                .frame(width: 85)
-                                .multilineTextAlignment(.trailing)
-
-                            Text("/ kWh")
-                                .font(.system(size: 11))
-                                .foregroundColor(.secondary)
+                        Button(action: {
+                            _ = powerMonitor.addHomePlace(name: "Rumah \(powerMonitor.homePlaces.count + 1)")
+                        }) {
+                            HStack(spacing: 4) {
+                                Image(systemName: "plus.circle.fill")
+                                    .font(.system(size: 10))
+                                Text("Add Home")
+                                    .font(.system(size: 10, weight: .semibold))
+                            }
                         }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
                     }
-                    .padding(10)
+                    .padding(.horizontal, 2)
 
-                    Divider().opacity(0.4)
-
-                    HStack(spacing: 6) {
-                        Button("R-1 (1,444)") {
-                            powerMonitor.tariffPerKWh = 1444.70
-                        }
-                        .buttonStyle(.bordered)
-                        .tint(powerMonitor.tariffPerKWh == 1444.70 ? .accentColor : nil)
-                        .controlSize(.mini)
-
-                        Button("R-2 (1,699)") {
-                            powerMonitor.tariffPerKWh = 1699.53
-                        }
-                        .buttonStyle(.bordered)
-                        .tint(powerMonitor.tariffPerKWh == 1699.53 ? .accentColor : nil)
-                        .controlSize(.mini)
-
-                        Button("Business") {
-                            powerMonitor.tariffPerKWh = 1444.70
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.mini)
-
-                        Spacer()
+                    ForEach(powerMonitor.homePlaces) { home in
+                        homePlaceCard(home)
                     }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 8)
                 }
-                .background(Color(NSColor.controlBackgroundColor).opacity(0.6))
-                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
 
                 // Section 3: General System
                 VStack(spacing: 0) {
@@ -538,6 +475,248 @@ public struct MenuBarPopoverView: View {
             .padding(.horizontal, 16)
             .padding(.vertical, 10)
         }
+    }
+
+    // MARK: - Home Place Card
+    private func homePlaceCard(_ home: HomePlace) -> some View {
+        let isActive = (powerMonitor.currentLocation == .home && powerMonitor.activeHomePlace?.id == home.id)
+
+        return VStack(alignment: .leading, spacing: 8) {
+            // Header: Name field + Active badge + Delete button
+            HStack(spacing: 6) {
+                Image(systemName: "house.fill")
+                    .font(.system(size: 11))
+                    .foregroundColor(isActive ? .blue : .secondary)
+
+                TextField("Home Name", text: Binding(
+                    get: { home.name },
+                    set: { newName in
+                        var updated = home
+                        updated.name = newName
+                        powerMonitor.updateHomePlace(updated)
+                    }
+                ))
+                .textFieldStyle(.plain)
+                .font(.system(size: 11, weight: .semibold))
+
+                Spacer()
+
+                if isActive {
+                    Text("ACTIVE")
+                        .font(.system(size: 8, weight: .bold))
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 2)
+                        .background(Color.blue.opacity(0.12))
+                        .foregroundColor(.blue)
+                        .clipShape(Capsule())
+                }
+
+                if powerMonitor.homePlaces.count > 1 {
+                    Button(action: {
+                        powerMonitor.deleteHomePlace(id: home.id)
+                    }) {
+                        Image(systemName: "trash")
+                            .font(.system(size: 10))
+                            .foregroundColor(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .help("Delete \(home.name)")
+                }
+            }
+
+            Divider().opacity(0.4)
+
+            // Tariff Row
+            HStack(spacing: 6) {
+                Text("PLN Tariff")
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundColor(.secondary)
+
+                Spacer()
+
+                HStack(spacing: 3) {
+                    Text("Rp")
+                        .font(.system(size: 10))
+                        .foregroundColor(.secondary)
+
+                    TextField("1444.70", value: Binding(
+                        get: { home.tariffPerKWh },
+                        set: { newT in
+                            var updated = home
+                            updated.tariffPerKWh = newT
+                            powerMonitor.updateHomePlace(updated)
+                        }
+                    ), format: .number.precision(.fractionLength(0...2)))
+                    .textFieldStyle(.roundedBorder)
+                    .frame(width: 75)
+                    .font(.system(size: 10))
+                    .multilineTextAlignment(.trailing)
+
+                    Text("/kWh")
+                        .font(.system(size: 10))
+                        .foregroundColor(.secondary)
+                }
+            }
+
+            // Quick Tariff Presets
+            HStack(spacing: 5) {
+                Button("R-1 (1,444)") {
+                    var updated = home
+                    updated.tariffPerKWh = 1444.70
+                    powerMonitor.updateHomePlace(updated)
+                }
+                .buttonStyle(.bordered)
+                .tint(home.tariffPerKWh == 1444.70 ? .accentColor : nil)
+                .controlSize(.mini)
+
+                Button("R-2 (1,699)") {
+                    var updated = home
+                    updated.tariffPerKWh = 1699.53
+                    powerMonitor.updateHomePlace(updated)
+                }
+                .buttonStyle(.bordered)
+                .tint(home.tariffPerKWh == 1699.53 ? .accentColor : nil)
+                .controlSize(.mini)
+
+                Spacer()
+            }
+
+            Divider().opacity(0.4)
+
+            // Wi-Fi SSIDs
+            VStack(alignment: .leading, spacing: 5) {
+                HStack {
+                    Text("Wi-Fi SSIDs")
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundColor(.secondary)
+
+                    Spacer()
+
+                    if let currentSSID = powerMonitor.currentSSID, !currentSSID.isEmpty {
+                        let isAlreadyAdded = home.wifiSSIDs.contains(currentSSID)
+                        Button(action: {
+                            powerMonitor.toggleCurrentWifiForHome(placeId: home.id)
+                        }) {
+                            HStack(spacing: 3) {
+                                Image(systemName: isAlreadyAdded ? "checkmark.circle.fill" : "plus.circle")
+                                    .font(.system(size: 9))
+                                Text(isAlreadyAdded ? "Wi-Fi Added" : "+ Current (\(currentSSID))")
+                                    .font(.system(size: 9, weight: .semibold))
+                            }
+                            .foregroundColor(isAlreadyAdded ? .blue : .primary)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+
+                if home.wifiSSIDs.isEmpty {
+                    Text("No Wi-Fi SSIDs assigned")
+                        .font(.system(size: 9))
+                        .foregroundColor(Color(NSColor.tertiaryLabelColor))
+                } else {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 5) {
+                            ForEach(home.wifiSSIDs, id: \.self) { wifi in
+                                HStack(spacing: 3) {
+                                    Image(systemName: "wifi")
+                                        .font(.system(size: 8))
+                                    Text(wifi)
+                                        .font(.system(size: 9))
+                                    Button(action: {
+                                        powerMonitor.removeWifiFromHome(placeId: home.id, ssid: wifi)
+                                    }) {
+                                        Image(systemName: "xmark.circle.fill")
+                                            .font(.system(size: 8))
+                                            .foregroundColor(.secondary)
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Color.blue.opacity(0.08))
+                                .clipShape(Capsule())
+                            }
+                        }
+                    }
+                }
+            }
+
+            Divider().opacity(0.4)
+
+            // GPS Safe Radius
+            VStack(alignment: .leading, spacing: 5) {
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("GPS Safe Radius")
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundColor(.secondary)
+
+                        if let dist = powerMonitor.distance(to: home) {
+                            let distText = dist < 1000 ? "\(Int(dist))m away" : String(format: "%.1f km away", dist / 1000.0)
+                            Text(dist <= home.radiusMeters ? "Inside radius (\(distText))" : "Outside radius (\(distText))")
+                                .font(.system(size: 9))
+                                .foregroundColor(.secondary)
+                        } else if home.latitude == nil {
+                            Text("Coordinates not set")
+                                .font(.system(size: 9))
+                                .foregroundColor(.secondary)
+                        } else {
+                            Text("GPS configured")
+                                .font(.system(size: 9))
+                                .foregroundColor(.secondary)
+                        }
+                    }
+
+                    Spacer()
+
+                    Picker("", selection: Binding(
+                        get: { Int(home.radiusMeters) },
+                        set: { powerMonitor.setRadiusForHome(placeId: home.id, meters: Double($0)) }
+                    )) {
+                        Text("50m").tag(50)
+                        Text("100m").tag(100)
+                        Text("150m").tag(150)
+                        Text("250m").tag(250)
+                        Text("500m").tag(500)
+                    }
+                    .pickerStyle(.segmented)
+                    .frame(width: 140)
+                }
+
+                HStack {
+                    Button(action: {
+                        powerMonitor.setGPSForHomeToCurrent(placeId: home.id)
+                    }) {
+                        HStack(spacing: 4) {
+                            Image(systemName: "location.fill")
+                                .font(.system(size: 9))
+                            Text(home.latitude == nil ? "Set Current GPS" : "Update GPS")
+                                .font(.system(size: 10, weight: .medium))
+                        }
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+
+                    Spacer()
+
+                    if home.latitude != nil {
+                        Button("Reset GPS") {
+                            powerMonitor.resetGPSForHome(placeId: home.id)
+                        }
+                        .buttonStyle(.plain)
+                        .font(.system(size: 9))
+                        .foregroundColor(.secondary)
+                    }
+                }
+            }
+        }
+        .padding(10)
+        .background(Color(NSColor.controlBackgroundColor).opacity(0.6))
+        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .stroke(isActive ? Color.blue.opacity(0.3) : Color(NSColor.separatorColor).opacity(0.3), lineWidth: 1)
+        )
     }
 
     // MARK: - Footer View (Updates info & bottom right icon actions)
